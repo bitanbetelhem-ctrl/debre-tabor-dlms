@@ -1,0 +1,24 @@
+name: debre_tabor_dl_verifier
+description: Debre Tabor City Transport Office — Mobile Driving License Verification App for Traffic Police Officers.
+publish_to: "none"
+version: 1.0.0+1
+
+environment:
+  sdk: ">=3.3.0 <4.0.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+  http: ^1.2.2
+  shared_preferences: ^2.3.3
+  mobile_scanner: ^6.0.2
+  geolocator: ^13.0.2
+  intl: ^0.19.0
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^5.0.0
+
+flutter:
+  uses-material-design: true
