@@ -41,13 +41,14 @@ ALLOWED_HOSTS = [
     h.strip()
     for h in os.environ.get(
         "DJANGO_ALLOWED_HOSTS",
-        "localhost,127.0.0.1,0.0.0.0,.onrender.com,.vercel.app,.pythonanywhere.com",
+        "localhost,127.0.0.1,0.0.0.0,.onrender.com,.vercel.app,.pythonanywhere.com,.up.railway.app,.railway.app",
     ).split(",")
     if h.strip()
 ]
-RENDER_EXTERNAL_HOSTNAME = os.environ.get("RENDER_EXTERNAL_HOSTNAME", "").strip()
-if RENDER_EXTERNAL_HOSTNAME and RENDER_EXTERNAL_HOSTNAME not in ALLOWED_HOSTS:
-    ALLOWED_HOSTS.append(RENDER_EXTERNAL_HOSTNAME)
+for _host_env in ("RENDER_EXTERNAL_HOSTNAME", "RAILWAY_PUBLIC_DOMAIN"):
+    _host_val = os.environ.get(_host_env, "").strip()
+    if _host_val and _host_val not in ALLOWED_HOSTS:
+        ALLOWED_HOSTS.append(_host_val)
 # Allow physical mobile devices on the same Wi-Fi/LAN to reach the dev server
 if DEBUG and "*" not in ALLOWED_HOSTS:
     ALLOWED_HOSTS.append("*")
@@ -277,6 +278,8 @@ CORS_ALLOWED_ORIGIN_REGEXES = [
     r"^https://.*\.onrender\.com$",
     r"^https://.*\.vercel\.app$",
     r"^https://.*\.pythonanywhere\.com$",
+    r"^https://.*\.up\.railway\.app$",
+    r"^https://.*\.railway\.app$",
     r"^http://localhost(:\d+)?$",
     r"^http://127\.0\.0\.1(:\d+)?$",
 ]
@@ -287,7 +290,7 @@ CSRF_TRUSTED_ORIGINS = [
     o.strip()
     for o in os.environ.get(
         "CSRF_TRUSTED_ORIGINS",
-        "https://*.onrender.com,https://*.vercel.app,https://*.pythonanywhere.com,http://localhost:5173,http://127.0.0.1:5173",
+        "https://*.onrender.com,https://*.vercel.app,https://*.pythonanywhere.com,https://*.up.railway.app,http://localhost:5173,http://127.0.0.1:5173",
     ).split(",")
     if o.strip()
 ]
