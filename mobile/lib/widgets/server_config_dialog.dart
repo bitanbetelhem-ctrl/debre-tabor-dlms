@@ -80,7 +80,7 @@ class _ServerConfigDialogState extends State<ServerConfigDialog> {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             const Text(
-              'Enter your PC Wi-Fi IP to connect from a physical Android phone:',
+              'Defaults to the live 24/7 Railway cloud backend. You can override it below for local testing:',
               style: TextStyle(fontSize: 12, color: Colors.black54),
             ),
             const SizedBox(height: 10),
@@ -89,7 +89,7 @@ class _ServerConfigDialogState extends State<ServerConfigDialog> {
               keyboardType: TextInputType.url,
               decoration: const InputDecoration(
                 labelText: 'API Base URL',
-                hintText: 'http://192.168.1.10:8000/api',
+                hintText: ApiService.defaultBaseUrl,
                 border: OutlineInputBorder(),
               ),
             ),
@@ -98,6 +98,10 @@ class _ServerConfigDialogState extends State<ServerConfigDialog> {
               spacing: 6,
               runSpacing: 6,
               children: [
+                ActionChip(
+                  label: const Text('Cloud (Railway)', style: TextStyle(fontSize: 11)),
+                  onPressed: () => _ctrl.text = ApiService.defaultBaseUrl,
+                ),
                 ActionChip(
                   label: const Text('Emulator (10.0.2.2)', style: TextStyle(fontSize: 11)),
                   onPressed: () => _ctrl.text = 'http://10.0.2.2:8000/api',

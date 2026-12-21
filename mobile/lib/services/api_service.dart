@@ -6,8 +6,11 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 /// REST API client connecting the Flutter verification app to the Django backend.
 ///
-/// Supports dynamic backend API URL configuration saved in SharedPreferences:
-/// - Android Emulator: `http://10.0.2.2:8000/api` (default)
+/// Defaults permanently to the live 24/7 Railway cloud backend:
+/// `https://backend-production-0944e95e.up.railway.app/api`
+///
+/// Can also be overridden dynamically via the Settings gear icon:
+/// - Android Emulator: `http://10.0.2.2:8000/api`
 /// - iOS Simulator:    `http://127.0.0.1:8000/api`
 /// - Physical Android: `http://<YOUR_PC_WIFI_IP>:8000/api`
 class ApiService {
@@ -15,8 +18,8 @@ class ApiService {
   static const String _refreshKey = 'dt_refresh_token';
   static const String _userKey = 'dt_user_json';
   static const String _baseUrlKey = 'dt_api_base_url';
-  static const String defaultBaseUrl = 'http://10.0.2.2:8000/api';
-  static const Duration _timeout = Duration(seconds: 12);
+  static const String defaultBaseUrl = 'https://backend-production-0944e95e.up.railway.app/api';
+  static const Duration _timeout = Duration(seconds: 15);
 
   /// Normalize user-entered URL so `192.168.1.5:8000` or
   /// `http://192.168.1.5:8000/` automatically becomes `http://192.168.1.5:8000/api`.
@@ -79,7 +82,7 @@ class ApiService {
       throw Exception('Connection timed out ($baseUrl). Check Wi-Fi and firewall.');
     }
     if (e is SocketException) {
-      throw Exception('Cannot reach server at $baseUrl. Verify PC IP and that Django is running on 0.0.0.0:8000.');
+      throw Exception('Cannot reach server at $baseUrl. Check your internet connection or verify the API URL.');
     }
     throw Exception(e.toString().replaceFirst('Exception: ', ''));
   }
