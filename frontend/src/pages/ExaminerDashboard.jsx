@@ -2,8 +2,10 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertOctagon,
   CheckCircle2,
+  Lock,
   MapPin,
   ShieldAlert,
+  ShieldCheck,
   Square,
   Upload,
   Video,
@@ -26,19 +28,38 @@ export default function ExaminerDashboard() {
   const [practicalScore, setPracticalScore] = useState('');
   const [remarks, setRemarks] = useState('');
 
-  // MediaRecorder + Geolocation state
+  // Live-only MediaRecorder + Geolocation + Server Capture Session refs/state
   const videoPreviewRef = useRef(null);
   const mediaRecorderRef = useRef(null);
   const streamRef = useRef(null);
   const chunksRef = useRef([]);
   const startTimeRef = useRef(null);
+  const timerRef = useRef(null);
+  const activeSessionRef = useRef(null);
+  const activeGpsRef = useRef(null);
 
+  const [isStarting, setIsStarting] = useState(false);
   const [isRecording, setIsRecording] = useState(false);
-  const [recordedBlob, setRecordedBlob] = useState(null);
+  const [elapsedLiveSec, setElapsedLiveSec] = useState(0);
+  const [captureSession, setCaptureSession] = useState(null);
+  const [pendingUpload, setPendingUpload] = useState(null);
   const [recordedUrl, setRecordedUrl] = useState('');
-  const [durationSec, setDurationSec] = useState(0);
   const [gps, setGps] = useState({ lat: null, lon: null, accuracy: null, status: 'Not captured' });
   const [uploadingVideo, setUploadingVideo] = useState(false);
+
+  const stopTimer = () => {
+    if (timerRef.current) {
+      clearInterval(timerRef.current);
+      timerRef.current = null;
+    }
+  };
+
+  const stopStream = () => {
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach((t) => t.stop());
+      streamRef.current = null;
+    }
+  };
 
   const loadExams = async () => {
     try {
@@ -59,9 +80,8 @@ export default function ExaminerDashboard() {
   useEffect(() => {
     loadExams();
     return () => {
-      if (streamRef.current) {
-        streamRef.current.getTracks().forEach((t) => t.stop());
-      }
+      stopTimer();
+      stopStream();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -74,9 +94,11 @@ export default function ExaminerDashboard() {
     setBacLevel(exam.alcohol_bac_level ?? '0.000');
     setAlcoholNotes(exam.alcohol_notes ?? '');
     if (!keepVideo) {
-      setRecordedBlob(null);
+      setPendingUpload(null);
       setRecordedUrl('');
-      setDurationSec(0);
+      setCaptureSession(null);
+      setElapsedLiveSec(0);
+      activeSessionRef.current = null;
     }
   };
 
@@ -123,119 +145,207 @@ export default function ExaminerDashboard() {
     }
   };
 
-  const captureGPS = () => {
-    if (!navigator.geolocation) {
-      setGps({ lat: 11.85, lon: 38.0167, accuracy: 25, status: 'Fallback Debre Tabor coords' });
+  // Strictly requires live browser Geolocation coordinates (no spoofed fallback)
+  const acquireLiveGPS = () =>
+    new Promise((resolve, reject) => {
+      if (!navigator.geolocation) {
+        reject(new Error('Geolocation is not supported on this device/browser.'));
+        return;
+      }
+      setGps((g) => ({ ...g, status: 'Acquiring live GPS...' }));
+      navigator.geolocation.getCurrentPosition(
+        (pos) => {
+          const locked = {
+            lat: pos.coords.latitude.toFixed(6),
+            lon: pos.coords.longitude.toFixed(6),
+            accuracy: Math.round(pos.coords.accuracy),
+            status: 'Live GPS Locked',
+          };
+          setGps(locked);
+          activeGpsRef.current = locked;
+          resolve(locked);
+        },
+        (err) => {
+          const reason =
+            err.code === 1
+              ? 'Location permission denied. Enable GPS/Location to record live exam video.'
+              : 'Unable to lock live GPS signal. Move to an open area and retry.';
+          setGps({ lat: null, lon: null, accuracy: null, status: reason });
+          activeGpsRef.current = null;
+          reject(new Error(reason));
+        },
+        { enableHighAccuracy: true, timeout: 12000, maximumAge: 0 }
+      );
+    });
+
+  const submitLiveVideoEvidence = async ({ examId, blob, durationSec, session, gpsSnapshot }) => {
+    if (!blob || !session?.capture_session_token || !gpsSnapshot?.lat || !gpsSnapshot?.lon) {
+      setMsg({
+        type: 'error',
+        text: 'Live upload blocked: missing capture_session_token or active GPS coordinates.',
+      });
       return;
     }
-    setGps((g) => ({ ...g, status: 'Acquiring GPS...' }));
-    navigator.geolocation.getCurrentPosition(
-      (pos) => {
-        setGps({
-          lat: pos.coords.latitude.toFixed(6),
-          lon: pos.coords.longitude.toFixed(6),
-          accuracy: Math.round(pos.coords.accuracy),
-          status: 'GPS Locked',
-        });
-      },
-      () => {
-        // Fallback coordinates of Debre Tabor if browser denies location permission
-        setGps({
-          lat: '11.850000',
-          lon: '38.016700',
-          accuracy: 50,
-          status: 'Debre Tabor default (GPS permission unavailable)',
-        });
-      },
-      { enableHighAccuracy: true, timeout: 8000 }
-    );
-  };
-
-  const startRecording = async () => {
-    captureGPS();
-    chunksRef.current = [];
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
-      streamRef.current = stream;
-      if (videoPreviewRef.current) {
-        videoPreviewRef.current.srcObject = stream;
-        videoPreviewRef.current.play().catch(() => {});
-      }
-      const mr = new MediaRecorder(stream, {
-        mimeType: MediaRecorder.isTypeSupported('video/webm;codecs=vp8')
-          ? 'video/webm;codecs=vp8'
-          : 'video/webm',
-      });
-      mr.ondataavailable = (ev) => {
-        if (ev.data.size > 0) chunksRef.current.push(ev.data);
-      };
-      mr.onstop = () => {
-        const blob = new Blob(chunksRef.current, { type: 'video/webm' });
-        setRecordedBlob(blob);
-        setRecordedUrl(URL.createObjectURL(blob));
-        const secs = Math.max(1, Math.round((Date.now() - startTimeRef.current) / 1000));
-        setDurationSec(secs);
-        stream.getTracks().forEach((t) => t.stop());
-      };
-      startTimeRef.current = Date.now();
-      mediaRecorderRef.current = mr;
-      mr.start(1000);
-      setIsRecording(true);
-      setRecordedBlob(null);
-      setRecordedUrl('');
-    } catch (err) {
-      setMsg({ type: 'error', text: `Camera/Mic unavailable: ${err.message}` });
-    }
-  };
-
-  const stopRecording = () => {
-    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
-      mediaRecorderRef.current.stop();
-    }
-    setIsRecording(false);
-  };
-
-  const uploadVideoEvidence = async (customFile = null) => {
-    if (!current) return;
-    const fileToUpload =
-      customFile ||
-      (recordedBlob
-        ? new File([recordedBlob], `exam_${current.id}_${Date.now()}.webm`, { type: 'video/webm' })
-        : null);
-    if (!fileToUpload) return;
 
     setUploadingVideo(true);
+    const mimeType = blob.type || 'video/webm';
+    const ext = mimeType.includes('mp4') ? 'mp4' : 'webm';
+    const fileToUpload = new File([blob], `live_exam_${examId}_${Date.now()}.${ext}`, {
+      type: mimeType,
+    });
+
     const fd = new FormData();
     fd.append('video_file', fileToUpload);
-    fd.append('duration_seconds', String(durationSec || 0));
-    if (gps.lat) fd.append('latitude', String(gps.lat));
-    if (gps.lon) fd.append('longitude', String(gps.lon));
-    if (gps.accuracy) fd.append('gps_accuracy_meters', String(gps.accuracy));
+    fd.append('capture_session_token', session.capture_session_token);
+    fd.append('duration_seconds', String(durationSec));
+    fd.append('latitude', String(gpsSnapshot.lat));
+    fd.append('longitude', String(gpsSnapshot.lon));
+    if (gpsSnapshot.accuracy != null) {
+      fd.append('gps_accuracy_meters', String(gpsSnapshot.accuracy));
+    }
     fd.append('captured_at', new Date().toISOString());
-    fd.append('notes', `Live road test capture — GPS status: ${gps.status}`);
+    fd.append(
+      'notes',
+      `Live-only MediaRecorder capture (Session ${session.capture_session_token.slice(0, 8)}, GPS ±${gpsSnapshot.accuracy ?? '?'}m)`
+    );
 
     try {
-      await api.post(`/exams/${current.id}/upload-video/`, fd, {
+      const res = await api.post(`/exams/${examId}/upload-video/`, fd, {
         headers: { 'Content-Type': 'multipart/form-data' },
       });
       setMsg({
         type: 'success',
-        text: 'Practical exam video evidence uploaded with GPS coordinates and server timestamp!',
+        text: `Verified live video evidence #${res.data.id} saved (SHA-256: ${String(
+          res.data.sha256_hash || ''
+        ).slice(0, 12)}..., GPS: ${res.data.latitude}, ${res.data.longitude}).`,
       });
-      setRecordedBlob(null);
+      setPendingUpload(null);
       setRecordedUrl('');
+      setCaptureSession(null);
+      activeSessionRef.current = null;
       await loadExams();
     } catch (err) {
+      setPendingUpload({ examId, blob, durationSec, session, gpsSnapshot });
       setMsg({ type: 'error', text: extractError(err) });
     } finally {
       setUploadingVideo(false);
     }
   };
 
+  const startRecording = async () => {
+    if (!current || isStarting || isRecording) return;
+    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
+      setMsg({
+        type: 'error',
+        text: 'This browser does not support live camera/MediaRecorder capture.',
+      });
+      return;
+    }
+
+    setMsg({ type: '', text: '' });
+    setPendingUpload(null);
+    setRecordedUrl('');
+    setIsStarting(true);
+
+    let liveStream = null;
+    try {
+      // 1. Lock live GPS coordinates first (required for anti-fraud verification)
+      const gpsLocked = await acquireLiveGPS();
+
+      // 2. Open live camera & microphone stream
+      liveStream = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
+      streamRef.current = liveStream;
+
+      // 3. Request single-use server capture_session_token & server_started_at
+      const sessionRes = await api.post(`/exams/${current.id}/start-capture-session/`, {
+        latitude: gpsLocked.lat,
+        longitude: gpsLocked.lon,
+      });
+      const session = sessionRes.data;
+      setCaptureSession(session);
+      activeSessionRef.current = session;
+
+      if (videoPreviewRef.current) {
+        videoPreviewRef.current.srcObject = liveStream;
+        videoPreviewRef.current.play().catch(() => {});
+      }
+
+      const preferredMime = MediaRecorder.isTypeSupported('video/webm;codecs=vp8,opus')
+        ? 'video/webm;codecs=vp8,opus'
+        : MediaRecorder.isTypeSupported('video/webm;codecs=vp8')
+        ? 'video/webm;codecs=vp8'
+        : MediaRecorder.isTypeSupported('video/webm')
+        ? 'video/webm'
+        : '';
+
+      const mr = preferredMime
+        ? new MediaRecorder(liveStream, { mimeType: preferredMime })
+        : new MediaRecorder(liveStream);
+
+      const examIdAtStart = current.id;
+      chunksRef.current = [];
+      startTimeRef.current = Date.now();
+      setElapsedLiveSec(0);
+
+      mr.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) chunksRef.current.push(ev.data);
+      };
+
+      mr.onstop = () => {
+        stopTimer();
+        stopStream();
+        if (videoPreviewRef.current) {
+          videoPreviewRef.current.srcObject = null;
+        }
+        const blobType = mr.mimeType || 'video/webm';
+        const blob = new Blob(chunksRef.current, { type: blobType });
+        const durationSec = Math.max(1, Math.round((Date.now() - startTimeRef.current) / 1000));
+        setRecordedUrl(URL.createObjectURL(blob));
+        setIsRecording(false);
+
+        const payload = {
+          examId: examIdAtStart,
+          blob,
+          durationSec,
+          session: activeSessionRef.current,
+          gpsSnapshot: activeGpsRef.current,
+        };
+        setPendingUpload(payload);
+        // Immediately transmit recorded live stream with single-use token & GPS
+        submitLiveVideoEvidence(payload);
+      };
+
+      mediaRecorderRef.current = mr;
+      mr.start(1000);
+      setIsRecording(true);
+      timerRef.current = setInterval(() => {
+        setElapsedLiveSec(Math.max(0, Math.floor((Date.now() - startTimeRef.current) / 1000)));
+      }, 500);
+    } catch (err) {
+      stopTimer();
+      stopStream();
+      setCaptureSession(null);
+      activeSessionRef.current = null;
+      setMsg({ type: 'error', text: err?.response ? extractError(err) : err.message });
+    } finally {
+      setIsStarting(false);
+    }
+  };
+
+  const stopRecording = () => {
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+      mediaRecorderRef.current.stop();
+    } else {
+      stopTimer();
+      stopStream();
+      setIsRecording(false);
+    }
+  };
+
   return (
     <Layout
       title="Examiner Testing Portal"
-      subtitle="Conduct mandatory Pre-Exam Alcohol Tests, record theory/practical scores, and capture live GPS-tagged road test video evidence."
+      subtitle="Conduct mandatory Pre-Exam Alcohol Tests, record theory/practical scores, and capture tamper-resistant live GPS-tagged road test videos."
     >
       {msg.text && (
         <div
@@ -298,7 +408,7 @@ export default function ExaminerDashboard() {
                     </div>
                     <p className="text-xs mt-1">
                       BAC Reading: <strong>{current.alcohol_bac_level}</strong>. This candidate is
-                      automatically blocked from taking, scoring, or uploading practical road test video evidence.
+                      automatically blocked from taking, scoring, or recording practical road test video evidence.
                     </p>
                   </div>
                 </div>
@@ -411,19 +521,30 @@ export default function ExaminerDashboard() {
                 </div>
               </form>
 
-              {/* 3. Live Practical Exam Video Evidence (MediaRecorder + Geolocation) */}
+              {/* 3. STRICT ANTI-FRAUD LIVE-ONLY Video Capture */}
               <div className="card p-5">
-                <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+                <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
                   <div className="flex items-center gap-2 text-sm font-bold text-slate-900">
                     <Video className="h-4 w-4 text-gov-700" />
-                    Step 3: Live Practical Exam Video Evidence (GPS + Timestamp)
+                    Step 3: Live-Only Practical Exam Video Evidence
                   </div>
-                  <div className="flex items-center gap-1.5 text-xs text-slate-600">
+                  <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 border border-emerald-200 px-2.5 py-0.5 text-[11px] font-bold text-emerald-800">
+                    <Lock className="h-3 w-3" /> Anti-Fraud Mode: Pre-recorded Uploads Disabled
+                  </span>
+                </div>
+
+                <div className="mb-3 flex flex-wrap items-center gap-3 text-xs text-slate-600">
+                  <span className="inline-flex items-center gap-1">
                     <MapPin className="h-3.5 w-3.5 text-emerald-600" />
-                    <span>
-                      {gps.lat && gps.lon ? `${gps.lat}, ${gps.lon}` : gps.status}
+                    {gps.lat && gps.lon ? `${gps.lat}, ${gps.lon} (±${gps.accuracy}m)` : gps.status}
+                  </span>
+                  {captureSession && (
+                    <span className="inline-flex items-center gap-1 font-mono text-[11px] text-gov-700 bg-gov-50 px-2 py-0.5 rounded">
+                      <ShieldCheck className="h-3 w-3" />
+                      Session: {captureSession.capture_session_token.slice(0, 8)}… | Start:{' '}
+                      {new Date(captureSession.server_started_at).toLocaleTimeString()}
                     </span>
-                  </div>
+                  )}
                 </div>
 
                 {isAlcoholBlocked ? (
@@ -436,6 +557,7 @@ export default function ExaminerDashboard() {
                       <video
                         ref={videoPreviewRef}
                         muted={isRecording}
+                        playsInline
                         controls={!!recordedUrl && !isRecording}
                         src={!isRecording && recordedUrl ? recordedUrl : undefined}
                         className="h-full w-full object-cover"
@@ -443,47 +565,49 @@ export default function ExaminerDashboard() {
                       {isRecording && (
                         <div className="absolute left-3 top-3 flex items-center gap-2 rounded-full bg-red-600 px-3 py-1 text-xs font-bold text-white shadow">
                           <span className="h-2 w-2 rounded-full bg-white animate-pulse" />
-                          REC &bull; {new Date().toLocaleTimeString()}
+                          LIVE REC &bull; {elapsedLiveSec}s
+                        </div>
+                      )}
+                      {uploadingVideo && (
+                        <div className="absolute inset-0 bg-slate-900/70 flex items-center justify-center text-white text-xs font-bold">
+                          Verifying server token &amp; uploading live video…
                         </div>
                       )}
                     </div>
 
+                    <p className="mt-2 text-[11px] text-slate-500">
+                      Clicking <strong>Start Live Recording</strong> locks your live GPS coordinates, requests a
+                      single-use server session token, and transmits the recording automatically the instant you stop
+                      (max 120s transmission buffer). Gallery and file uploads are strictly blocked.
+                    </p>
+
                     <div className="mt-3 flex flex-wrap gap-2">
-                      <button type="button" onClick={captureGPS} className="btn-secondary text-xs">
-                        <MapPin className="h-3.5 w-3.5" /> Capture GPS
-                      </button>
                       {!isRecording ? (
-                        <button type="button" onClick={startRecording} className="btn-primary text-xs">
-                          <Video className="h-3.5 w-3.5" /> Start Live Recording
+                        <button
+                          type="button"
+                          disabled={isStarting || uploadingVideo}
+                          onClick={startRecording}
+                          className="btn-primary text-xs"
+                        >
+                          <Video className="h-3.5 w-3.5" />
+                          {isStarting ? 'Locking GPS & Session…' : 'Start Live Recording'}
                         </button>
                       ) : (
                         <button type="button" onClick={stopRecording} className="btn-danger text-xs">
-                          <Square className="h-3.5 w-3.5" /> Stop Recording
+                          <Square className="h-3.5 w-3.5" /> Stop &amp; Submit Live Video
                         </button>
                       )}
-                      {recordedBlob && (
+                      {pendingUpload && !isRecording && (
                         <button
                           type="button"
                           disabled={uploadingVideo}
-                          onClick={() => uploadVideoEvidence()}
+                          onClick={() => submitLiveVideoEvidence(pendingUpload)}
                           className="btn-success text-xs"
                         >
                           <Upload className="h-3.5 w-3.5" />
-                          {uploadingVideo ? 'Uploading...' : `Upload Recorded Video (${durationSec}s)`}
+                          {uploadingVideo ? 'Uploading…' : `Retry Live Submit (${pendingUpload.durationSec}s)`}
                         </button>
                       )}
-                      <label className="btn-secondary text-xs cursor-pointer">
-                        <Upload className="h-3.5 w-3.5" /> Attach Video File
-                        <input
-                          type="file"
-                          accept="video/*"
-                          className="hidden"
-                          onChange={(e) => {
-                            const f = e.target.files?.[0];
-                            if (f) uploadVideoEvidence(f);
-                          }}
-                        />
-                      </label>
                     </div>
                   </>
                 )}
@@ -492,7 +616,7 @@ export default function ExaminerDashboard() {
                 {current.video_evidence?.length > 0 && (
                   <div className="mt-4 border-t border-slate-100 pt-3 space-y-2">
                     <div className="text-xs font-bold uppercase text-slate-500">
-                      Attached Video Evidence ({current.video_evidence.length})
+                      Verified Live Video Evidence ({current.video_evidence.length})
                     </div>
                     {current.video_evidence.map((v) => (
                       <div key={v.id} className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs">
@@ -503,7 +627,7 @@ export default function ExaminerDashboard() {
                             rel="noreferrer"
                             className="font-bold text-gov-700 hover:underline"
                           >
-                            Evidence #{v.id} ({v.duration_seconds}s)
+                            Evidence #{v.id} ({v.duration_seconds}s live)
                           </a>
                           <span className="text-slate-500">
                             Server Timestamp: {new Date(v.uploaded_at).toLocaleString()}
@@ -511,7 +635,11 @@ export default function ExaminerDashboard() {
                         </div>
                         <div className="mt-1 text-[11px] text-slate-600 font-mono">
                           GPS: {v.latitude || 'N/A'}, {v.longitude || 'N/A'} | SHA256:{' '}
-                          {(v.sha256_hash || '').slice(0, 16)}...
+                          {(v.sha256_hash || '').slice(0, 16)}…
+                          {v.capture_session_token && (
+                            <> | Session: {String(v.capture_session_token).slice(0, 8)}…</>
+                          )}
+                          {v.elapsed_seconds != null && <> | Elapsed: {v.elapsed_seconds}s</>}
                         </div>
                       </div>
                     ))}

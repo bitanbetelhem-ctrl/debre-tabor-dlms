@@ -7,6 +7,7 @@ Phase 3 API views:
 """
 
 import csv
+import uuid
 from decimal import Decimal
 
 from django.contrib.auth import get_user_model
@@ -33,6 +34,7 @@ from .models import (
     AttendanceStatus,
     ExamOverallResult,
     Examination,
+    ExamVideoCaptureSession,
     ExamVideoEvidence,
     SessionType,
     SystemSetting,
@@ -641,6 +643,67 @@ class ExaminationViewSet(viewsets.ModelViewSet):
         )
         return Response(ExaminationSerializer(exam, context={"request": request}).data)
 
+    LIVE_UPLOAD_MAX_BUFFER_SECONDS = 120
+
+    @action(detail=True, methods=["post"], url_path="start-capture-session")
+    def start_capture_session(self, request, pk=None):
+        """
+        Issue a single-use server capture_session_token and server_started_at
+        timestamp right when the examiner begins live MediaRecorder capture.
+        """
+        if request.user.role not in (UserRole.EXAMINER, UserRole.ADMIN):
+            return Response(
+                {"detail": "Only Examiners can start live practical exam recording sessions."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        exam = self.get_object()
+
+        if exam.alcohol_test_result == AlcoholTestResult.FAIL or exam.is_blocked_by_alcohol:
+            return Response(
+                {
+                    "detail": (
+                        "Candidate is BLOCKED due to Positive Alcohol Test. "
+                        "Live practical road test recording cannot be started."
+                    ),
+                    "code": "ALCOHOL_BLOCKED",
+                },
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        lat = request.data.get("latitude")
+        lon = request.data.get("longitude")
+        try:
+            parsed_lat = Decimal(str(round(float(lat), 6))) if lat not in (None, "", "null") else None
+            parsed_lon = Decimal(str(round(float(lon), 6))) if lon not in (None, "", "null") else None
+        except (ValueError, TypeError):
+            parsed_lat = None
+            parsed_lon = None
+
+        session = ExamVideoCaptureSession.objects.create(
+            examination=exam,
+            examiner=request.user,
+            initial_latitude=parsed_lat,
+            initial_longitude=parsed_lon,
+        )
+        log_audit(
+            request=request,
+            action="EXAM_CAPTURE_SESSION_STARTED",
+            resource_type="ExamVideoCaptureSession",
+            resource_id=session.id,
+            description=(
+                f"Issued live capture session {session.token} for "
+                f"{exam.application.application_number} at {session.server_started_at.isoformat()}."
+            ),
+        )
+        return Response(
+            {
+                "capture_session_token": str(session.token),
+                "server_started_at": session.server_started_at.isoformat(),
+                "max_buffer_seconds": self.LIVE_UPLOAD_MAX_BUFFER_SECONDS,
+            },
+            status=status.HTTP_201_CREATED,
+        )
+
     @action(
         detail=True,
         methods=["post"],
@@ -648,7 +711,12 @@ class ExaminationViewSet(viewsets.ModelViewSet):
         parser_classes=[parsers.MultiPartParser, parsers.FormParser],
     )
     def upload_video(self, request, pk=None):
-        """Attach live MediaRecorder practical road test video tagged with GPS & server timestamp."""
+        """
+        Accept ONLY live MediaRecorder practical exam video backed by a valid,
+        single-use server capture_session_token within the strict live-transmission
+        window (recording duration + max 120s buffer). Rejects pre-recorded,
+        delayed, or replayed uploads with HTTP 400.
+        """
         if request.user.role not in (UserRole.EXAMINER, UserRole.ADMIN):
             return Response({"detail": "Only Examiners can upload practical exam video evidence."}, status=403)
         exam = self.get_object()
@@ -662,37 +730,173 @@ class ExaminationViewSet(viewsets.ModelViewSet):
                 status=status.HTTP_403_FORBIDDEN,
             )
 
-        video_file = request.FILES.get("video_file")
-        if not video_file:
-            return Response({"video_file": "No video file provided."}, status=400)
+        # 1. Require valid single-use capture_session_token
+        raw_token = str(request.data.get("capture_session_token") or "").strip()
+        if not raw_token:
+            log_audit(
+                request=request,
+                action="PRE_RECORDED_VIDEO_REJECTED",
+                resource_type="Examination",
+                resource_id=exam.id,
+                description=f"Rejected video upload for {exam.application.application_number}: missing capture_session_token.",
+            )
+            return Response(
+                {
+                    "detail": "Anti-fraud violation: missing live capture_session_token. Pre-recorded or gallery uploads are strictly prohibited.",
+                    "code": "PRE_RECORDED_VIDEO_REJECTED",
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
-        sha_hash = sha256_of_file(video_file)
-        lat = request.data.get("latitude")
-        lon = request.data.get("longitude")
+        try:
+            session_uuid = uuid.UUID(raw_token)
+        except ValueError:
+            return Response(
+                {
+                    "detail": "Anti-fraud violation: malformed capture_session_token.",
+                    "code": "PRE_RECORDED_VIDEO_REJECTED",
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        # 2. Require active live GPS coordinates
+        lat_raw = request.data.get("latitude")
+        lon_raw = request.data.get("longitude")
+        if lat_raw in (None, "", "null") or lon_raw in (None, "", "null"):
+            return Response(
+                {
+                    "detail": "Live GPS coordinates (latitude and longitude) are required for practical exam video evidence.",
+                    "code": "GPS_REQUIRED",
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        try:
+            latitude = Decimal(str(round(float(lat_raw), 6)))
+            longitude = Decimal(str(round(float(lon_raw), 6)))
+        except (ValueError, TypeError):
+            return Response(
+                {
+                    "detail": "Invalid GPS coordinates provided.",
+                    "code": "GPS_REQUIRED",
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        # 3. Validate video file & claimed duration
+        video_file = request.FILES.get("video_file")
+        if not video_file or video_file.size == 0:
+            return Response({"video_file": "No live video stream provided."}, status=400)
+
+        try:
+            duration_seconds = float(request.data.get("duration_seconds") or 0)
+        except (ValueError, TypeError):
+            duration_seconds = 0.0
+        if duration_seconds < 0:
+            duration_seconds = 0.0
+
         acc = request.data.get("gps_accuracy_meters")
         captured_at_raw = request.data.get("captured_at")
-        duration = request.data.get("duration_seconds") or 0
+        server_now = timezone.now()
 
-        evidence = ExamVideoEvidence.objects.create(
-            examination=exam,
-            video_file=video_file,
-            duration_seconds=int(float(duration)) if duration else 0,
-            latitude=Decimal(str(round(float(lat), 6))) if lat not in (None, "", "null") else None,
-            longitude=Decimal(str(round(float(lon), 6))) if lon not in (None, "", "null") else None,
-            gps_accuracy_meters=float(acc) if acc not in (None, "", "null") else None,
-            captured_at=parse_datetime(captured_at_raw) if captured_at_raw else timezone.now(),
-            recorded_by=request.user,
-            sha256_hash=sha_hash,
-            notes=request.data.get("notes", ""),
-        )
+        with transaction.atomic():
+            session = (
+                ExamVideoCaptureSession.objects.select_for_update()
+                .filter(token=session_uuid, examination=exam)
+                .first()
+            )
+            if not session:
+                log_audit(
+                    request=request,
+                    action="PRE_RECORDED_VIDEO_REJECTED",
+                    resource_type="Examination",
+                    resource_id=exam.id,
+                    description=f"Rejected unknown capture_session_token {raw_token} for {exam.application.application_number}.",
+                )
+                return Response(
+                    {
+                        "detail": "Invalid or unrecognized live capture_session_token for this examination.",
+                        "code": "PRE_RECORDED_VIDEO_REJECTED",
+                    },
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            if session.is_used:
+                log_audit(
+                    request=request,
+                    action="PRE_RECORDED_VIDEO_REJECTED",
+                    resource_type="ExamVideoCaptureSession",
+                    resource_id=session.id,
+                    description=f"Blocked replay attack: capture_session_token {raw_token} was already used.",
+                )
+                return Response(
+                    {
+                        "detail": "Replay rejected: this single-use capture_session_token has already been used.",
+                        "code": "PRE_RECORDED_VIDEO_REJECTED",
+                    },
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            # 4. Strict live-transmission elapsed-time check
+            elapsed_seconds = (server_now - session.server_started_at).total_seconds()
+            too_late = elapsed_seconds > (duration_seconds + self.LIVE_UPLOAD_MAX_BUFFER_SECONDS)
+            too_short = duration_seconds > (elapsed_seconds + 10.0)
+
+            if elapsed_seconds < 0 or too_late or too_short:
+                reason = (
+                    f"Delayed upload exceeded live buffer ({elapsed_seconds:.1f}s elapsed vs "
+                    f"{duration_seconds:.1f}s duration + {self.LIVE_UPLOAD_MAX_BUFFER_SECONDS}s buffer)."
+                    if too_late
+                    else f"Claimed duration ({duration_seconds:.1f}s) exceeds real server elapsed time ({elapsed_seconds:.1f}s)."
+                )
+                log_audit(
+                    request=request,
+                    action="PRE_RECORDED_VIDEO_REJECTED",
+                    resource_type="ExamVideoCaptureSession",
+                    resource_id=session.id,
+                    description=f"Rejected {exam.application.application_number}: {reason}",
+                )
+                return Response(
+                    {
+                        "detail": f"Pre-recorded or delayed video rejected. {reason}",
+                        "code": "PRE_RECORDED_VIDEO_REJECTED",
+                        "elapsed_seconds": round(elapsed_seconds, 2),
+                        "duration_seconds": round(duration_seconds, 2),
+                        "max_buffer_seconds": self.LIVE_UPLOAD_MAX_BUFFER_SECONDS,
+                    },
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            # Mark single-use session consumed atomically
+            session.is_used = True
+            session.used_at = server_now
+            session.save(update_fields=["is_used", "used_at"])
+
+            sha_hash = sha256_of_file(video_file)
+            evidence = ExamVideoEvidence.objects.create(
+                examination=exam,
+                capture_session=session,
+                video_file=video_file,
+                duration_seconds=int(round(duration_seconds)),
+                elapsed_seconds=round(elapsed_seconds, 2),
+                server_started_at=session.server_started_at,
+                latitude=latitude,
+                longitude=longitude,
+                gps_accuracy_meters=float(acc) if acc not in (None, "", "null") else None,
+                captured_at=parse_datetime(captured_at_raw) if captured_at_raw else server_now,
+                recorded_by=request.user,
+                sha256_hash=sha_hash,
+                notes=request.data.get("notes", ""),
+            )
+
         log_audit(
             request=request,
             action="EXAM_VIDEO_UPLOADED",
             resource_type="ExamVideoEvidence",
             resource_id=evidence.id,
             description=(
-                f"Uploaded video evidence for {exam.application.application_number} "
-                f"(GPS: {evidence.latitude}, {evidence.longitude}; SHA256: {sha_hash[:12]}...)."
+                f"Verified live video for {exam.application.application_number} "
+                f"(session={str(session.token)[:8]}..., elapsed={elapsed_seconds:.1f}s, "
+                f"duration={duration_seconds:.1f}s, GPS={latitude},{longitude}, SHA256={sha_hash[:12]}...)."
             ),
         )
         return Response(ExamVideoEvidenceSerializer(evidence, context={"request": request}).data, status=201)

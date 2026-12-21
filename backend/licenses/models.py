@@ -542,14 +542,54 @@ class Examination(models.Model):
         return f"Exam: {self.application.application_number} ({self.get_overall_result_display()})"
 
 
+class ExamVideoCaptureSession(models.Model):
+    """
+    Single-use server-issued capture session token for anti-fraud live-only
+    practical exam video recording. Prevents pre-recorded or replayed uploads.
+    """
+
+    examination = models.ForeignKey(
+        Examination, on_delete=models.CASCADE, related_name="capture_sessions"
+    )
+    token = models.UUIDField(default=uuid.uuid4, unique=True, editable=False, db_index=True)
+    examiner = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="video_capture_sessions",
+    )
+    server_started_at = models.DateTimeField(auto_now_add=True)
+    initial_latitude = models.DecimalField(max_digits=9, decimal_places=6, null=True, blank=True)
+    initial_longitude = models.DecimalField(max_digits=9, decimal_places=6, null=True, blank=True)
+    is_used = models.BooleanField(default=False, db_index=True)
+    used_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["-server_started_at"]
+
+    def __str__(self) -> str:
+        state = "USED" if self.is_used else "ACTIVE"
+        return f"CaptureSession {self.token} ({state}) for {self.examination.application.application_number}"
+
+
 class ExamVideoEvidence(models.Model):
     """Live MediaRecorder practical exam video tagged with GPS coordinates & server timestamp."""
 
     examination = models.ForeignKey(
         Examination, on_delete=models.CASCADE, related_name="video_evidence"
     )
+    capture_session = models.OneToOneField(
+        ExamVideoCaptureSession,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="video_evidence",
+    )
     video_file = models.FileField(upload_to="exam_videos/%Y/%m/")
     duration_seconds = models.PositiveIntegerField(default=0)
+    elapsed_seconds = models.FloatField(null=True, blank=True)
+    server_started_at = models.DateTimeField(null=True, blank=True)
     latitude = models.DecimalField(max_digits=9, decimal_places=6, null=True, blank=True)
     longitude = models.DecimalField(max_digits=9, decimal_places=6, null=True, blank=True)
     gps_accuracy_meters = models.FloatField(null=True, blank=True)

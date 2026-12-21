@@ -151,11 +151,23 @@ class ExamVideoEvidenceSerializer(serializers.ModelSerializer):
     recorded_by_name = serializers.CharField(
         source="recorded_by.full_name", read_only=True, default=None
     )
+    capture_session_token = serializers.UUIDField(
+        source="capture_session.token", read_only=True, default=None
+    )
 
     class Meta:
         model = ExamVideoEvidence
         fields = "__all__"
-        read_only_fields = ["id", "uploaded_at", "recorded_by", "sha256_hash"]
+        read_only_fields = [
+            "id",
+            "capture_session",
+            "capture_session_token",
+            "server_started_at",
+            "elapsed_seconds",
+            "uploaded_at",
+            "recorded_by",
+            "sha256_hash",
+        ]
 
 
 class ExaminationSerializer(serializers.ModelSerializer):
