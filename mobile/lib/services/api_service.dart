@@ -162,7 +162,93 @@ class ApiService {
     await prefs.remove(_userKey);
   }
 
-  /// Verify a driving license via QR payload or manual license number search.
+  static final RegExp _licenseNumRegex = RegExp(r'DT-DL-\d{4}-\d+', caseSensitive: false);
+  static final RegExp _appNumRegex = RegExp(r'DT-APP-\d{4}-\d+', caseSensitive: false);
+  static final RegExp _uuidRegex = RegExp(
+    r'^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$',
+  );
+
+  /// Extracts a structured lookup target from any scanned QR/barcode string:
+  /// - `DTDLMS|DT-DL-2025-00101|<uuid>` -> sends full `qr_payload`
+  /// - `DTSLIP|DT-APP-2026-00001|<uuid>|CAT` -> sends full `qr_payload`
+  /// - JSON (`{"license_number": "..."}`) -> extracts `license_number` / `token`
+  /// - URL (`...?license_number=...`) -> extracts `license_number` / `token`
+  /// - Embedded `DT-DL-YYYY-NNNNN` -> extracts `license_number`
+  /// - UUID token -> sends `token`
+  /// - Plain text -> sends trimmed uppercase `license_number`
+  static Map<String, String> parseScannedCode(String raw) {
+    final cleaned = raw.trim();
+    if (cleaned.isEmpty) return {'type': 'empty', 'value': ''};
+
+    final upper = cleaned.toUpperCase();
+    if (upper.startsWith('DTDLMS|') || upper.startsWith('DTSLIP|')) {
+      return {'type': 'qr_payload', 'value': cleaned};
+    }
+
+    if (cleaned.startsWith('{') && cleaned.endsWith('}')) {
+      try {
+        final decoded = jsonDecode(cleaned);
+        if (decoded is Map<String, dynamic>) {
+          final lic = (decoded['license_number'] ??
+                  decoded['licenseNumber'] ??
+                  decoded['number'] ??
+                  '')
+              .toString()
+              .trim();
+          final tok = (decoded['verification_token'] ?? decoded['token'] ?? '')
+              .toString()
+              .trim();
+          if (lic.isNotEmpty) {
+            return {'type': 'license_number', 'value': lic.toUpperCase()};
+          }
+          if (tok.isNotEmpty && _uuidRegex.hasMatch(tok)) {
+            return {'type': 'token', 'value': tok};
+          }
+        }
+      } catch (_) {}
+    }
+
+    if (cleaned.contains('://')) {
+      final uri = Uri.tryParse(cleaned);
+      if (uri != null) {
+        final licParam = (uri.queryParameters['license_number'] ??
+                uri.queryParameters['license'] ??
+                '')
+            .trim();
+        final tokParam = (uri.queryParameters['token'] ?? '').trim();
+        if (licParam.isNotEmpty) {
+          return {'type': 'license_number', 'value': licParam.toUpperCase()};
+        }
+        if (tokParam.isNotEmpty && _uuidRegex.hasMatch(tokParam)) {
+          return {'type': 'token', 'value': tokParam};
+        }
+      }
+    }
+
+    final licMatch = _licenseNumRegex.firstMatch(cleaned);
+    if (licMatch != null) {
+      return {
+        'type': 'license_number',
+        'value': licMatch.group(0)!.toUpperCase(),
+      };
+    }
+
+    final appMatch = _appNumRegex.firstMatch(cleaned);
+    if (appMatch != null) {
+      return {
+        'type': 'qr_payload',
+        'value': appMatch.group(0)!.toUpperCase(),
+      };
+    }
+
+    if (_uuidRegex.hasMatch(cleaned)) {
+      return {'type': 'token', 'value': cleaned};
+    }
+
+    return {'type': 'license_number', 'value': upper};
+  }
+
+  /// Verify a driving license via QR payload, token, or manual license number search.
   /// Automatically logs a roadside InspectionLog record on the Django backend.
   Future<Map<String, dynamic>> verifyLicense({
     required String query,
@@ -174,11 +260,21 @@ class ApiService {
   }) async {
     final baseUrl = await getBaseUrl();
     var token = await getToken();
-    final isQr = method == 'QR_SCAN' || query.toUpperCase().startsWith('DTDLMS|');
+    final parsed = parseScannedCode(query);
+    final fieldKey = parsed['type'] == 'qr_payload'
+        ? 'qr_payload'
+        : (parsed['type'] == 'token' ? 'token' : 'license_number');
+    final fieldVal = parsed['value'] ?? query.trim();
+
+    if (fieldVal.isEmpty) {
+      throw Exception('Scanned code is empty.');
+    }
+
+    final effectiveMethod = method == 'QR_SCAN' ? 'QR_SCAN' : 'MANUAL_SEARCH';
 
     final body = jsonEncode(<String, dynamic>{
-      isQr ? 'qr_payload' : 'license_number': query.trim(),
-      'inspection_method': isQr ? 'QR_SCAN' : 'MANUAL_SEARCH',
+      fieldKey: fieldVal,
+      'inspection_method': effectiveMethod,
       'location_name': locationName,
       'notes': notes,
       if (latitude != null) 'latitude': latitude.toStringAsFixed(6),

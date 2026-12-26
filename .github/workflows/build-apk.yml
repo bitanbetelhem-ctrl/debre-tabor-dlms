@@ -29,16 +29,105 @@ jobs:
       - name: Verify Flutter environment
         run: flutter --version
 
-      - name: Generate Android runner (preserving AndroidManifest.xml)
+      - name: Generate Android runner and preserve manifest & ProGuard rules
         working-directory: mobile
         run: |
           cp android/app/src/main/AndroidManifest.xml /tmp/AndroidManifest.xml.bak
+          cp android/app/proguard-rules.pro /tmp/proguard-rules.pro.bak
           flutter create . --platforms=android --org et.gov.debretabor --project-name debre_tabor_dl_verifier
           cp /tmp/AndroidManifest.xml.bak android/app/src/main/AndroidManifest.xml
+          cp /tmp/proguard-rules.pro.bak android/app/proguard-rules.pro
+
+      - name: Configure Gradle for ML Kit Barcode, MultiDex, and ProGuard
+        working-directory: mobile
+        run: |
+          python3 - <<'EOF'
+          import pathlib, re
+
+          kts = pathlib.Path("android/app/build.gradle.kts")
+          groovy = pathlib.Path("android/app/build.gradle")
+
+          if kts.exists():
+              text = kts.read_text(encoding="utf-8")
+              # Ensure minSdk >= 21
+              text = re.sub(r"minSdk\s*=\s*flutter\.minSdkVersion", "minSdk = 21", text)
+              # Enable multiDexEnabled inside defaultConfig
+              if "multiDexEnabled" not in text:
+                  text = text.replace(
+                      "defaultConfig {",
+                      "defaultConfig {\n        multiDexEnabled = true",
+                      1,
+                  )
+              # Attach ProGuard rules to release buildType
+              if "proguard-rules.pro" not in text and 'getByName("release")' in text:
+                  text = text.replace(
+                      'getByName("release") {',
+                      'getByName("release") {\n            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")',
+                      1,
+                  )
+              # Add ML Kit barcode scanning dependencies (bundled + Play Services)
+              deps_block = """
+          dependencies {
+              implementation("com.google.mlkit:barcode-scanning:17.3.0")
+              implementation("com.google.android.gms:play-services-mlkit-barcode-scanning:18.3.0")
+          }
+          """
+              if "play-services-mlkit-barcode-scanning" not in text:
+                  if "dependencies {" in text:
+                      text = text.replace(
+                          "dependencies {",
+                          'dependencies {\n    implementation("com.google.mlkit:barcode-scanning:17.3.0")\n    implementation("com.google.android.gms:play-services-mlkit-barcode-scanning:18.3.0")',
+                          1,
+                      )
+                  else:
+                      text += "\n" + deps_block
+              kts.write_text(text, encoding="utf-8")
+              print("Patched android/app/build.gradle.kts")
+
+          elif groovy.exists():
+              text = groovy.read_text(encoding="utf-8")
+              text = re.sub(r"minSdkVersion\s+flutter\.minSdkVersion", "minSdkVersion 21", text)
+              text = re.sub(r"minSdk\s*=\s*flutter\.minSdkVersion", "minSdk 21", text)
+              if "multiDexEnabled" not in text:
+                  text = text.replace(
+                      "defaultConfig {",
+                      "defaultConfig {\n        multiDexEnabled true",
+                      1,
+                  )
+              if "proguard-rules.pro" not in text and "release {" in text:
+                  text = text.replace(
+                      "release {",
+                      "release {\n            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'",
+                      1,
+                  )
+              deps_block = """
+          dependencies {
+              implementation 'com.google.mlkit:barcode-scanning:17.3.0'
+              implementation 'com.google.android.gms:play-services-mlkit-barcode-scanning:18.3.0'
+          }
+          """
+              if "play-services-mlkit-barcode-scanning" not in text:
+                  if "dependencies {" in text:
+                      text = text.replace(
+                          "dependencies {",
+                          "dependencies {\n    implementation 'com.google.mlkit:barcode-scanning:17.3.0'\n    implementation 'com.google.android.gms:play-services-mlkit-barcode-scanning:18.3.0'",
+                          1,
+                      )
+                  else:
+                      text += "\n" + deps_block
+              groovy.write_text(text, encoding="utf-8")
+              print("Patched android/app/build.gradle")
+          else:
+              raise SystemExit("Neither build.gradle.kts nor build.gradle found!")
+          EOF
 
       - name: Install Dart/Flutter dependencies
         working-directory: mobile
         run: flutter pub get
+
+      - name: Analyze Dart code
+        working-directory: mobile
+        run: flutter analyze --no-fatal-infos
 
       - name: Build release APK
         working-directory: mobile
